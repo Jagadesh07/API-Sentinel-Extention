@@ -18,13 +18,21 @@ def test_target_allowlist_enforcement():
     assert allowed is False
     assert "not in the authorized target allowlist" in reason
 
-    # Cloud metadata IP must be strictly prohibited
-    allowed_meta, reason_meta = is_target_allowed("http://169.254.169.254/latest/meta-data")
+    # Cloud metadata IP must be strictly prohibited (even if mistakenly allowlisted)
+    allowed_meta, reason_meta = is_target_allowed("http://169.254.169.254/latest/meta-data", ["169.254.169.254"])
     assert allowed_meta is False
     assert "metadata" in reason_meta.lower()
 
     # Invalid schemes rejected
     assert is_target_allowed("ftp://localhost:21")[0] is False
+
+
+def test_url_scan_rejects_unallowlisted_public_host():
+    import pytest
+    from backend.app.main import _load_spec_from_url
+
+    with pytest.raises(ValueError, match="not in the authorized target allowlist"):
+        _load_spec_from_url("https://unauthorized-target.example.com/openapi.json")
 
 
 def test_api_discovery_on_demo_specs():

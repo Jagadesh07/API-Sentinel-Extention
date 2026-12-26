@@ -51,3 +51,34 @@ def test_reconciliation_detects_mismatches():
 
     # Undocumented response field (role was returned but not in spec)
     assert "UNDOCUMENTED_RESPONSE_FIELD" in subtypes
+
+
+def test_reconciliation_catches_bool_for_int_and_string_mismatch():
+    endpoints = [
+        {
+            "path": "/items",
+            "method": "GET",
+            "security": [],
+            "response_schemas": {
+                "200": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "count": {"type": "integer"},
+                            "label": {"type": "string"},
+                        },
+                    }
+                }
+            },
+        }
+    ]
+    obs = {
+        "endpoint": "/items",
+        "method": "GET",
+        "category": "BASELINE_VALID",
+        "request": {"headers": {}},
+        "response": {"status_code": 200, "headers": {}, "body": {"count": True, "label": 42}},
+    }
+    type_mismatches = [m for m in reconcile_spec_with_runtime(endpoints, [obs]) if m["subtype"] == "DATA_TYPE_MISMATCH"]
+    fields = {m["evidence"]["field"] for m in type_mismatches}
+    assert fields == {"count", "label"}

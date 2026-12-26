@@ -56,3 +56,13 @@ def test_telemetry_sanitization():
     assert "my_cleartext_password" not in sanitized_body["password"]
     assert "sk-1234567890abcdef" not in sanitized_body["api_key"]
     assert sanitized_body["username"] == "alice"
+
+
+@pytest.mark.anyio
+async def test_runtime_compare_rejects_unauthorized_targets():
+    from backend.app.runtime import compare_get
+
+    with pytest.raises(PermissionError, match="rejected"):
+        await compare_get("http://169.254.169.254/latest/meta-data", "http://localhost:8000/health")
+    with pytest.raises(PermissionError, match="rejected"):
+        await compare_get("http://localhost:8000/health", "https://unauthorized.example.com/api")

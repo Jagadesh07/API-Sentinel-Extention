@@ -12,16 +12,17 @@ try:
             break
 except Exception:
     pass
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode, urljoin, urlparse
 from typing import Optional
-from fastapi import FastAPI, HTTPException, Header, Response
+from fastapi import Depends, FastAPI, HTTPException, Header, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 import httpx
 from google.auth.transport.requests import Request as GoogleRequest
 from google.auth.exceptions import GoogleAuthError
 from google.oauth2 import id_token
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 import asyncio
 from typing import Any
 from .analyzers import contract_findings, load_spec, security_findings, source_consumers
@@ -35,18 +36,60 @@ from .fuzzer import run_fuzzing_suite
 from .reconciliation import reconcile_spec_with_runtime
 from .drift import analyze_version_drift
 from .correlation import correlate_all_findings
+from .db import (
+    APP_VERSION,
+    VaultConfigurationError,
+    VaultDatabaseUnavailableError,
+    database_health,
+    dispose_engine,
+    get_db,
+)
+from .rate_limit import RateLimitExceeded, vault_rate_limiter
 from . import vault
+from . import vault_service
 
 cancellation_event = asyncio.Event()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize()
-    yield
+    try:
+        yield
+    finally:
+        dispose_engine()
 
-app = FastAPI(title="API-Sentinel", lifespan=lifespan)
-cors_origins = [origin.strip() for origin in os.getenv("API_SENTINEL_CORS_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
+app = FastAPI(title="API-Sentinel", version=APP_VERSION, lifespan=lifespan)
+cors_origins = [origin.strip() for origin in os.getenv("API_SENTINEL_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=cors_origins, allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def vault_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/vault") or request.url.path.startswith("/health"):
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.exception_handler(VaultConfigurationError)
+def handle_vault_config_error(_request: Request, exc: VaultConfigurationError) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Cache-Control": "no-store, private"})
+
+
+@app.exception_handler(VaultDatabaseUnavailableError)
+def handle_vault_db_unavailable(_request: Request, exc: VaultDatabaseUnavailableError) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Cache-Control": "no-store, private"})
+
+
+@app.exception_handler(RateLimitExceeded)
+def handle_rate_limit(_request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"detail": str(exc)},
+        headers={"Retry-After": str(exc.retry_after_seconds), "Cache-Control": "no-store, private"},
+    )
 
 class ScanRequest(BaseModel):
     old_spec: str
@@ -66,15 +109,31 @@ class ApiKeyCreate(BaseModel):
     name: str
     api_key: str
     description: str = ""
+    environment: str = "production"
     expiry_date: Optional[str] = None
     scopes: str = ""
+    idempotency_key: Optional[str] = None
+
+class ApiKeyGenerate(BaseModel):
+    provider: str = "API-Sentinel"
+    name: str
+    description: str = ""
+    environment: str = "production"
+    expiry_date: Optional[str] = None
+    scopes: str = ""
+    idempotency_key: Optional[str] = None
 
 class ApiKeyUpdate(BaseModel):
     provider: Optional[str] = None
     name: Optional[str] = None
     description: Optional[str] = None
+    environment: Optional[str] = None
     expiry_date: Optional[str] = None
     scopes: Optional[str] = None
+
+class ApiKeyRotate(BaseModel):
+    api_key: Optional[str] = None
+    expiry_date: Optional[str] = None
 
 class ScanSecretsRequest(BaseModel): source_dir: str
 
@@ -126,114 +185,396 @@ def google_settings() -> tuple[str, str, str]:
 def bearer(authorization: Optional[str]) -> Optional[str]:
     return authorization.removeprefix("Bearer ").strip() if authorization and authorization.startswith("Bearer ") else None
 
-def vault_user(authorization: Optional[str] = Header(default=None), reauth: bool = False) -> int:
-    try: return vault.current_user(bearer(authorization), reauth)
-    except PermissionError as error: raise HTTPException(status_code=401, detail=str(error)) from error
+def _client_key(request: Request, action: str) -> str:
+    host = request.client.host if request.client else "unknown"
+    return f"{action}:{host}"
+
+def _require_session(
+    session: Session,
+    authorization: Optional[str],
+    *,
+    reauth: bool = False,
+):
+    try:
+        return vault_service.get_active_session(session, bearer(authorization), require_reauth=reauth)
+    except PermissionError as error:
+        raise HTTPException(status_code=401, detail=str(error)) from error
 
 def vault_error(error: Exception) -> HTTPException:
-    return HTTPException(status_code=400 if isinstance(error, ValueError) else 404, detail=str(error))
+    if isinstance(error, ValueError):
+        return HTTPException(status_code=400, detail=str(error))
+    if isinstance(error, PermissionError):
+        return HTTPException(status_code=403, detail=str(error))
+    return HTTPException(status_code=404, detail=str(error))
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health() -> dict[str, Any]:
+    db_status = database_health()
+    return {"status": "ok", "version": APP_VERSION, "database": db_status}
+
+@app.get("/health/ready")
+def health_ready() -> JSONResponse:
+    db_status = database_health()
+    code = 200 if db_status.get("ready") else 503
+    return JSONResponse(
+        status_code=code,
+        content={"ready": bool(db_status.get("ready")), "version": APP_VERSION, "database": db_status},
+    )
 
 @app.post("/vault/auth/register", status_code=201)
-def vault_register(credentials: Credentials) -> dict[str, str]:
+def vault_register(
+    credentials: Credentials,
+    request: Request,
+    session: Session = Depends(get_db),
+) -> dict[str, str]:
+    vault_rate_limiter.check(_client_key(request, "register"), limit=10, window_seconds=60)
     try:
-        vault.register(credentials.username, credentials.password)
+        vault_service.register_user(session, credentials.username, credentials.password)
+        session.commit()
         return {"status": "registered"}
-    except ValueError as error: raise vault_error(error)
+    except ValueError as error:
+        raise vault_error(error)
 
 @app.post("/vault/auth/login")
-def vault_login(credentials: Credentials) -> dict[str, str]:
-    try: return {"access_token": vault.login(credentials.username, credentials.password), "token_type": "bearer"}
-    except PermissionError as error: raise HTTPException(status_code=401, detail="Invalid vault credentials") from error
+def vault_login(
+    credentials: Credentials,
+    request: Request,
+    session: Session = Depends(get_db),
+) -> dict[str, str]:
+    vault_rate_limiter.check(_client_key(request, "login"), limit=15, window_seconds=60)
+    try:
+        token = vault_service.login_user(session, credentials.username, credentials.password)
+        session.commit()
+        return {"access_token": token, "token_type": "bearer"}
+    except PermissionError as error:
+        raise HTTPException(status_code=401, detail="Invalid vault credentials") from error
 
 @app.post("/vault/auth/google/start")
-def vault_google_start() -> dict[str, str]:
+def vault_google_start(
+    request: Request,
+    session: Session = Depends(get_db),
+) -> dict[str, str]:
+    vault_rate_limiter.check(_client_key(request, "google_start"), limit=15, window_seconds=60)
     client_id, _, redirect_uri = google_settings()
-    state, nonce = vault.create_google_state()
+    state, nonce = vault_service.create_google_state(session, purpose="login")
+    session.commit()
+    query = urlencode({"client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code", "scope": "openid email profile", "state": state, "nonce": nonce, "prompt": "select_account"})
+    return {"authorization_url": f"https://accounts.google.com/o/oauth2/v2/auth?{query}", "state": state}
+
+@app.post("/vault/auth/google/reauth/start")
+def vault_google_reauth_start(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> dict[str, str]:
+    vault_rate_limiter.check(_client_key(request, "google_reauth_start"), limit=15, window_seconds=60)
+    active = _require_session(session, authorization)
+    client_id, _, redirect_uri = google_settings()
+    token = bearer(authorization)
+    state, nonce = vault_service.create_google_state(
+        session,
+        purpose="reauth",
+        expected_user_id=active.user_id,
+        target_session_token=token,
+    )
+    session.commit()
     query = urlencode({"client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code", "scope": "openid email profile", "state": state, "nonce": nonce, "prompt": "select_account"})
     return {"authorization_url": f"https://accounts.google.com/o/oauth2/v2/auth?{query}", "state": state}
 
 @app.get("/vault/auth/google/callback")
-def vault_google_callback(state: str, code: Optional[str] = None, error: Optional[str] = None) -> HTMLResponse:
+def vault_google_callback(
+    state: str,
+    code: Optional[str] = None,
+    error: Optional[str] = None,
+    session: Session = Depends(get_db),
+) -> HTMLResponse:
     try:
         client_id, client_secret, redirect_uri = google_settings()
-        nonce = vault.google_nonce(state)
+        meta = vault_service.google_state_metadata(session, state)
+        nonce = meta["nonce"]
         if error or not code:
-            vault.fail_google_login(state, error or "Google did not return an authorization code")
-            return HTMLResponse("<h1>Google sign-in was cancelled.</h1><p>You may close this tab and return to VS Code.</p>", status_code=400)
+            vault_service.fail_google_login(session, state, error or "Google did not return an authorization code")
+            session.commit()
+            return HTMLResponse("<h1>Google sign-in was cancelled.</h1><p>You may close this tab and return to API-Sentinel.</p>", status_code=400)
         token_response = httpx.post("https://oauth2.googleapis.com/token", data={"code": code, "client_id": client_id, "client_secret": client_secret, "redirect_uri": redirect_uri, "grant_type": "authorization_code"}, timeout=10)
         token_response.raise_for_status()
         claims = id_token.verify_oauth2_token(token_response.json()["id_token"], GoogleRequest(), client_id, clock_skew_in_seconds=10)
         if claims.get("iss") not in {"accounts.google.com", "https://accounts.google.com"} or not claims.get("email_verified") or claims.get("nonce") != nonce:
             raise PermissionError("Google identity verification failed")
-        vault.complete_google_login(state, str(claims["sub"]), str(claims["email"]), str(claims.get("name", "")), str(claims.get("picture", "")))
-        return HTMLResponse("<h1>Google sign-in complete.</h1><p>You may close this tab and return to VS Code.</p>")
+        vault_service.complete_google_login(session, state, str(claims["sub"]), str(claims["email"]), str(claims.get("name", "")), str(claims.get("picture", "")))
+        session.commit()
+        label = "re-verification" if meta["purpose"] == "reauth" else "sign-in"
+        return HTMLResponse(f"<h1>Google {label} complete.</h1><p>You may close this tab and return to API-Sentinel.</p>")
     except (httpx.HTTPError, GoogleAuthError, KeyError, ValueError, PermissionError) as exc:
-        logging.getLogger("uvicorn.error").warning("Google OAuth callback failed: %s: %s", type(exc).__name__, exc)
-        vault.fail_google_login(state, "Google sign-in could not be verified")
-        return HTMLResponse("<h1>Google sign-in failed.</h1><p>Return to VS Code and try again.</p>", status_code=401)
+        logging.getLogger("uvicorn.error").warning("Google OAuth callback failed: %s", type(exc).__name__)
+        try:
+            vault_service.fail_google_login(session, state, "Google verification could not be completed")
+            session.commit()
+        except Exception:
+            session.rollback()
+        return HTMLResponse("<h1>Google sign-in failed.</h1><p>Return to API-Sentinel and try again.</p>", status_code=401)
 
 @app.get("/vault/auth/google/poll")
-def vault_google_poll(state: str) -> dict[str, str]:
-    try: return vault.google_login_result(state)
-    except PermissionError as error: raise HTTPException(status_code=401, detail=str(error)) from error
+def vault_google_poll(state: str, session: Session = Depends(get_db)) -> dict[str, str]:
+    try:
+        result = vault_service.google_login_result(session, state)
+        session.commit()
+        return result
+    except PermissionError as error:
+        raise HTTPException(status_code=401, detail=str(error)) from error
 
 @app.post("/vault/auth/logout", status_code=204)
-def vault_logout(authorization: Optional[str] = Header(default=None)) -> Response:
-    vault.logout(bearer(authorization)); return Response(status_code=204)
+def vault_logout(
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> Response:
+    vault_service.logout_session(session, bearer(authorization))
+    session.commit()
+    return Response(status_code=204)
 
 @app.get("/vault/auth/me")
-def vault_me(authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    return vault.get_profile(vault_user(authorization))
+def vault_me(
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active = _require_session(session, authorization)
+    return vault_service.get_profile(session, active.user_id)
 
 @app.post("/vault/auth/reauth")
-def vault_reauth(credentials: Credentials, authorization: Optional[str] = Header(default=None)) -> dict[str, str]:
-    try: vault.reauthenticate(bearer(authorization) or "", credentials.password); return {"status": "reauthenticated"}
-    except PermissionError as error: raise HTTPException(status_code=401, detail="Invalid vault credentials") from error
+def vault_reauth(
+    credentials: Credentials,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> dict[str, str]:
+    vault_rate_limiter.check(_client_key(request, "reauth"), limit=10, window_seconds=60)
+    try:
+        vault_service.reauthenticate_local(session, bearer(authorization) or "", credentials.password)
+        session.commit()
+        return {"status": "reauthenticated"}
+    except PermissionError as error:
+        raise HTTPException(status_code=401, detail=str(error)) from error
 
 @app.get("/vault/keys")
-def vault_keys(authorization: Optional[str] = Header(default=None), warning_days: int = 30) -> list[dict]:
-    return vault.list_keys(vault_user(authorization), warning_days)
+def vault_keys(
+    authorization: Optional[str] = Header(default=None),
+    warning_days: int = 30,
+    session: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    active = _require_session(session, authorization)
+    return vault_service.list_keys(session, active.user_id, warning_days)
 
 @app.get("/vault/summary")
-def vault_summary(authorization: Optional[str] = Header(default=None), warning_days: int = 30) -> dict[str, int]:
-    counts = Counter(key["status"] for key in vault.list_keys(vault_user(authorization), warning_days))
-    return {"active": counts["ACTIVE"], "expiring_soon": counts["EXPIRING SOON"], "expired": counts["EXPIRED"], "no_expiry": counts["NO EXPIRY"]}
+def vault_summary(
+    authorization: Optional[str] = Header(default=None),
+    warning_days: int = 30,
+    session: Session = Depends(get_db),
+) -> dict[str, int]:
+    active = _require_session(session, authorization)
+    counts = Counter(key["status"] for key in vault_service.list_keys(session, active.user_id, warning_days))
+    return {
+        "active": counts["ACTIVE"],
+        "expiring_soon": counts["EXPIRING SOON"],
+        "expired": counts["EXPIRED"],
+        "no_expiry": counts["NO EXPIRY"],
+        "revoked": counts["REVOKED"],
+    }
+
+@app.get("/vault/keys/{key_id}")
+def vault_get_key(
+    key_id: int,
+    authorization: Optional[str] = Header(default=None),
+    warning_days: int = 30,
+    session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active = _require_session(session, authorization)
+    try:
+        return vault_service.get_key_metadata(session, active.user_id, key_id, warning_days)
+    except LookupError as error:
+        raise vault_error(error)
 
 @app.post("/vault/keys", status_code=201)
-def vault_add_key(item: ApiKeyCreate, authorization: Optional[str] = Header(default=None)) -> dict:
-    if not item.provider.strip() or not item.name.strip() or not item.api_key.strip(): raise HTTPException(status_code=400, detail="Provider, name, and API key are required")
-    try: return vault.save_key(vault_user(authorization), item.model_dump())
-    except ValueError as error: raise vault_error(error)
+def vault_add_key(
+    item: ApiKeyCreate,
+    authorization: Optional[str] = Header(default=None),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active = _require_session(session, authorization)
+    try:
+        created = vault_service.save_key(
+            session,
+            active.user_id,
+            item.model_dump(),
+            key_origin="imported",
+            idempotency_key=idempotency_key or item.idempotency_key,
+            actor_auth_method=active.auth_method,
+        )
+        session.commit()
+        return created
+    except ValueError as error:
+        raise vault_error(error)
+
+@app.post("/vault/keys/import", status_code=201)
+def vault_import_key(
+    item: ApiKeyCreate,
+    authorization: Optional[str] = Header(default=None),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active = _require_session(session, authorization)
+    try:
+        created = vault_service.save_key(
+            session,
+            active.user_id,
+            item.model_dump(),
+            key_origin="imported",
+            idempotency_key=idempotency_key or item.idempotency_key,
+            actor_auth_method=active.auth_method,
+        )
+        session.commit()
+        return created
+    except ValueError as error:
+        raise vault_error(error)
+
+@app.post("/vault/keys/generate", status_code=201)
+def vault_generate_key(
+    item: ApiKeyGenerate,
+    authorization: Optional[str] = Header(default=None),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active = _require_session(session, authorization)
+    try:
+        created = vault_service.generate_internal_key(
+            session,
+            active.user_id,
+            item.model_dump(),
+            idempotency_key=idempotency_key or item.idempotency_key,
+            actor_auth_method=active.auth_method,
+        )
+        session.commit()
+        return created
+    except ValueError as error:
+        raise vault_error(error)
 
 @app.patch("/vault/keys/{key_id}")
-def vault_update_key(key_id: int, item: ApiKeyUpdate, authorization: Optional[str] = Header(default=None)) -> dict:
-    try: return vault.update_key(vault_user(authorization), key_id, item.model_dump())
-    except (ValueError, LookupError) as error: raise vault_error(error)
+def vault_update_key(
+    key_id: int,
+    item: ApiKeyUpdate,
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active = _require_session(session, authorization)
+    payload = item.model_dump(exclude_unset=True)
+    try:
+        updated = vault_service.update_key(
+            session,
+            active.user_id,
+            key_id,
+            payload,
+            actor_auth_method=active.auth_method,
+        )
+        session.commit()
+        return updated
+    except (ValueError, LookupError) as error:
+        raise vault_error(error)
+
+@app.post("/vault/keys/{key_id}/revoke")
+def vault_revoke_key(
+    key_id: int,
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active = _require_session(session, authorization)
+    try:
+        revoked = vault_service.revoke_key(
+            session, active.user_id, key_id, actor_auth_method=active.auth_method
+        )
+        session.commit()
+        return revoked
+    except LookupError as error:
+        raise vault_error(error)
+
+@app.post("/vault/keys/{key_id}/rotate")
+def vault_rotate_key(
+    key_id: int,
+    item: ApiKeyRotate,
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active = _require_session(session, authorization)
+    fields = item.model_dump(exclude_unset=True)
+    kwargs: dict[str, Any] = {
+        "new_api_key": item.api_key,
+        "actor_auth_method": active.auth_method,
+    }
+    if "expiry_date" in fields:
+        kwargs["new_expiry_date"] = fields["expiry_date"]
+    try:
+        rotated = vault_service.rotate_key(session, active.user_id, key_id, **kwargs)
+        session.commit()
+        return rotated
+    except (ValueError, LookupError) as error:
+        raise vault_error(error)
 
 @app.delete("/vault/keys/{key_id}", status_code=204)
-def vault_delete_key(key_id: int, authorization: Optional[str] = Header(default=None)) -> Response:
-    try: vault.delete_key(vault_user(authorization), key_id); return Response(status_code=204)
-    except LookupError as error: raise vault_error(error)
+def vault_delete_key(
+    key_id: int,
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> Response:
+    active = _require_session(session, authorization)
+    try:
+        vault_service.delete_key(session, active.user_id, key_id, actor_auth_method=active.auth_method)
+        session.commit()
+        return Response(status_code=204)
+    except LookupError as error:
+        raise vault_error(error)
 
 @app.post("/vault/keys/{key_id}/reveal")
-def vault_reveal_key(key_id: int, authorization: Optional[str] = Header(default=None)) -> dict[str, str]:
-    try: return {"api_key": vault.reveal_key(vault_user(authorization, reauth=True), key_id)}
-    except (ValueError, LookupError) as error: raise vault_error(error)
+def vault_reveal_key(
+    key_id: int,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> dict[str, str]:
+    vault_rate_limiter.check(_client_key(request, "reveal"), limit=15, window_seconds=60)
+    active = _require_session(session, authorization, reauth=True)
+    try:
+        secret = vault_service.reveal_key(
+            session, active.user_id, key_id, actor_auth_method=active.auth_method
+        )
+        session.commit()
+        return {"api_key": secret}
+    except (ValueError, LookupError) as error:
+        raise vault_error(error)
+
+@app.get("/vault/audit")
+def vault_audit(
+    limit: int = 50,
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    active = _require_session(session, authorization)
+    return vault_service.list_user_audit_events(session, active.user_id, limit)
 
 @app.post("/vault/scan-project")
-def vault_scan_project(request: ScanSecretsRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, list[dict]]:
-    vault_user(authorization)
+def vault_scan_project(
+    request: ScanSecretsRequest,
+    authorization: Optional[str] = Header(default=None),
+    session: Session = Depends(get_db),
+) -> dict[str, list[dict]]:
+    _require_session(session, authorization)
     # Local development retains the existing scanner behaviour. Shared Docker
     # deployments override this to false because a remote client must never
     # choose paths to inspect on the server.
     if os.getenv("API_SENTINEL_ALLOW_PROJECT_SCAN", "true").lower() not in {"1", "true", "yes"}:
         raise HTTPException(status_code=403, detail="Project scanning is disabled on this shared vault server")
-    try: return {"findings": vault.scan_project(request.source_dir)}
-    except ValueError as error: raise vault_error(error)
+    try:
+        return {"findings": vault_service.scan_project(request.source_dir)}
+    except ValueError as error:
+        raise vault_error(error)
 
 @app.get("/history")
 def scan_history() -> list[dict]:
@@ -241,9 +582,11 @@ def scan_history() -> list[dict]:
 
 @app.post("/runtime-compare")
 async def runtime_compare(request: RuntimeRequest) -> dict:
-    """Run only user-supplied, authorized endpoint comparisons."""
+    """Run only user-supplied, authorized endpoint comparisons (fails closed on unauthorized hosts)."""
     try:
-        return await compare_get(request.old_url, request.new_url)
+        return await compare_get(request.old_url, request.new_url, allowed_targets=_server_allowed_targets())
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
     except httpx.HTTPError as error:
         raise HTTPException(status_code=400, detail=f"Runtime request failed: {error}") from error
 
@@ -408,12 +751,42 @@ def api_get_scan(scan_id: int) -> dict[str, Any]:
     return report
 
 
+def _server_allowed_targets(requested: Optional[list[str]] = None) -> list[str]:
+    """Return server-authorized scan targets; never blindly trusts arbitrary URL hostnames."""
+    env_allow = [
+        item.strip()
+        for item in os.getenv("API_SENTINEL_ALLOWED_TARGETS", "").split(",")
+        if item.strip()
+    ]
+    if os.getenv("API_SENTINEL_TRUST_REQUEST_ALLOWLIST", "false").lower() in {"1", "true", "yes"} and requested:
+        env_allow.extend(requested)
+    return env_allow
+
+
+def _safe_http_get(url: str, allowed_targets: list[str], *, max_redirects: int = 3) -> httpx.Response:
+    """Perform a GET request verifying the target allowlist on the initial URL and every redirect hop."""
+    current = url
+    for _ in range(max_redirects + 1):
+        allowed, reason = is_target_allowed(current, allowed_targets)
+        if not allowed:
+            raise ValueError(reason)
+        resp = httpx.get(current, timeout=8, follow_redirects=False)
+        if resp.status_code in {301, 302, 303, 307, 308}:
+            location = resp.headers.get("location")
+            if not location:
+                return resp
+            current = urljoin(current, location)
+            continue
+        return resp
+    raise ValueError("Too many redirects while fetching OpenAPI specification")
+
+
 def _load_spec_from_url(url: str, allowed_targets: Optional[list[str]] = None) -> tuple[dict[str, Any], str, str]:
-    """Fetch an OpenAPI spec from a URL, probe common spec paths, or synthesize a single-endpoint spec."""
+    """Fetch an OpenAPI spec strictly from an authorized target (no automatic host allowlisting or open redirects)."""
     parsed = urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"Invalid URL: {url}")
-    effective_allow = list(allowed_targets or []) + [parsed.hostname]
+    effective_allow = _server_allowed_targets(allowed_targets)
     allowed, reason = is_target_allowed(url, effective_allow)
     if not allowed:
         raise ValueError(reason)
@@ -427,11 +800,13 @@ def _load_spec_from_url(url: str, allowed_targets: Optional[list[str]] = None) -
 
     for candidate in candidates:
         try:
-            resp = httpx.get(candidate, timeout=8, follow_redirects=True)
+            resp = _safe_http_get(candidate, effective_allow)
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict) and isinstance(data.get("paths"), dict):
                     return data, candidate, origin
+        except ValueError:
+            raise
         except Exception:
             continue
 
@@ -457,7 +832,7 @@ async def api_full_scan(request: FullScanRequest) -> dict[str, Any]:
     try:
         target_spec_path = request.new_spec_path or request.spec_path
         url_input = request.spec_url or (request.target_base_url if not target_spec_path else None)
-        effective_allowed = list(request.allowed_targets or [])
+        effective_allowed = _server_allowed_targets(request.allowed_targets)
         target_base_url = request.target_base_url
 
         if target_spec_path:
@@ -467,9 +842,6 @@ async def api_full_scan(request: FullScanRequest) -> dict[str, Any]:
             main_spec, spec_source, origin = _load_spec_from_url(url_input, request.allowed_targets)
             if not target_base_url:
                 target_base_url = origin
-            host = urlparse(target_base_url).hostname
-            if host and host not in effective_allowed:
-                effective_allowed.append(host)
         else:
             raise HTTPException(status_code=400, detail="Must provide 'spec_path', 'new_spec_path', 'spec_url', or 'target_base_url'")
 
@@ -489,8 +861,11 @@ async def api_full_scan(request: FullScanRequest) -> dict[str, Any]:
             drift_changes = drift_data["changes"]
 
         # 4. Frontend Consumer Impact
-        changed_paths = {ep["path"] for ep in endpoints}
-        consumers = source_consumers(request.source_dir, changed_paths) if request.source_dir else []
+        if drift_data is not None:
+            consumers = drift_data.get("consumers", [])
+        else:
+            changed_paths = {ep["path"] for ep in endpoints}
+            consumers = source_consumers(request.source_dir, changed_paths) if request.source_dir and changed_paths else []
 
         # 5. Automated Input Generation
         inputs_data = generate_all_inputs(endpoints)

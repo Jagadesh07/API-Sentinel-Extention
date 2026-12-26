@@ -16,6 +16,7 @@
     {"command":"apiSentinel.vaultGoogleLogin","title":"API-Sentinel: Sign In with Google"},
     {"command":"apiSentinel.vaultLogout","title":"API-Sentinel: Sign Out"},
     {"command":"apiSentinel.vaultAddKey","title":"API-Sentinel: Add API Key"},
+    {"command":"apiSentinel.vaultGenerateKey","title":"API-Sentinel: Generate Internal API Key"},
     {"command":"apiSentinel.vaultManageKeys","title":"API-Sentinel: Manage API Keys"},
     {"command":"apiSentinel.vaultCheckExpiry","title":"API-Sentinel: Check API Key Expiry"},
     {"command":"apiSentinel.vaultScanSecrets","title":"API-Sentinel: Scan Project Secrets"}

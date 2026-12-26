@@ -1,0 +1,210 @@
+{
+  "audit_timestamp": "2026-12-26T16:19:46Z",
+  "application_version": "0.2.0",
+  "git_revision": "77e157b",
+  "overall_verdict": "BLOCKED — SECURITY OR VERIFICATION REQUIREMENTS REMAIN",
+  "remaining_blockers": [
+    {
+      "id": "SEC-OMEGA-001",
+      "severity": "CRITICAL",
+      "summary": "Previously shared neondb_owner and api_sentinel_app database passwords must be rotated in Neon Console, existing sessions terminated, and .env updated directly (not via chat)."
+    }
+  ],
+  "environment": {
+    "backend_url": "http://127.0.0.1:8000",
+    "dashboard_url": "http://127.0.0.1:5173",
+    "database_provider": "Neon PostgreSQL 18.7 (AWS ap-southeast-1)",
+    "database_name": "neondb",
+    "runtime_role": "api_sentinel_app",
+    "migration_role": "neondb_owner",
+    "tls_mode": "verify-full",
+    "channel_binding": "require",
+    "alembic_revision": "0001_initial_vault_schema"
+  },
+  "final_neon_counts": {
+    "vault_users": 1,
+    "vault_auth_identities": 1,
+    "api_keys": 1,
+    "vault_sessions": 0,
+    "vault_google_states": 0,
+    "vault_audit_events": 2
+  },
+  "performance": {
+    "runtime_cold_connect_ms": 1678.06,
+    "direct_connect_ms": 806.61,
+    "health_ready_warm_median_ms": 836.84,
+    "health_ready_warm_min_ms": 701.81,
+    "health_ready_warm_max_ms": 1056.96,
+    "full_scan_demo_ms": 551.5,
+    "dashboard_build_ms": 366,
+    "python_rss_mb": 102.9,
+    "node_rss_mb": 86.3
+  },
+  "tests": [
+    {
+      "category": "database",
+      "id": "DB-01",
+      "expected": "Pooled runtime connection authenticates as least-privilege api_sentinel_app with verify-full TLS",
+      "observed": "SELECT 1 returned 1; role=api_sentinel_app; attrs=(False,False,False,False); sslmode=verify-full; channel_binding=require",
+      "result": "PASS",
+      "duration_ms": 1678.06,
+      "evidence": "Live Neon query",
+      "severity": "INFO",
+      "remediation_status": "N/A"
+    },
+    {
+      "category": "database",
+      "id": "DB-02",
+      "expected": "Direct migration connection reaches 0001_initial_vault_schema with clean integrity and sequences",
+      "observed": "0 orphans, 0 duplicates, all 4 sequences aligned, 1/1 existing key decrypt-compatible",
+      "result": "PASS",
+      "duration_ms": 806.61,
+      "evidence": "alembic current + catalog audit",
+      "severity": "INFO",
+      "remediation_status": "N/A"
+    },
+    {
+      "category": "backend_pytest",
+      "id": "PYTEST-SUITE",
+      "expected": "All 33 backend unit/integration/regression tests pass",
+      "observed": "33 passed, 0 failed, 1 upstream Starlette warning",
+      "result": "PASS",
+      "duration_ms": 8790,
+      "evidence": "pytest backend/tests -v",
+      "severity": "INFO",
+      "remediation_status": "N/A"
+    },
+    {
+      "category": "security",
+      "id": "SEC-OMEGA-002",
+      "expected": "POST /runtime-compare and /api/full-scan reject unauthorized/metadata targets",
+      "observed": "runtime-compare returned 403; full-scan returned 400 allowlist rejection",
+      "result": "PASS",
+      "duration_ms": null,
+      "evidence": "Live HTTP probe + test_runtime_compare_rejects_unauthorized_targets",
+      "severity": "HIGH",
+      "remediation_status": "FIXED"
+    },
+    {
+      "category": "security",
+      "id": "SEC-OMEGA-001",
+      "expected": "Exposed neondb_owner and api_sentinel_app credentials rotated and old sessions terminated",
+      "observed": "Rotation not independently verified from workspace",
+      "result": "BLOCKED",
+      "duration_ms": null,
+      "evidence": "Credentials previously pasted in chat",
+      "severity": "CRITICAL",
+      "remediation_status": "USER_ACTION_REQUIRED"
+    },
+    {
+      "category": "regression",
+      "id": "SCAN-DET-01",
+      "expected": "Deterministic full scan with accurate consumer diagnostics and preserved distinct drift findings",
+      "observed": "Repeated scans returned 34 findings; GET /users email removed, GET /users/{id} name retained, GET /legacy removed",
+      "result": "PASS",
+      "duration_ms": 551.5,
+      "evidence": "Live POST /api/full-scan + test_correlation_preserves_distinct_drift_findings_and_exact_route_match",
+      "severity": "MEDIUM",
+      "remediation_status": "FIXED"
+    },
+    {
+      "category": "browser_e2e",
+      "id": "PW-DASH-TABS",
+      "expected": "All 8 implemented dashboard tabs render cleanly with zero console/page errors",
+      "observed": "All 8 tabs verified; 0 console errors; 0 page errors",
+      "result": "PASS",
+      "duration_ms": 2800,
+      "evidence": "dashboard/tests/e2e/dashboard-tabs.spec.ts",
+      "severity": "INFO",
+      "remediation_status": "N/A"
+    },
+    {
+      "category": "browser_e2e",
+      "id": "PW-VAULT-LIFECYCLE",
+      "expected": "Reveal + 60s auto-clear, edit, rotate, revoke, delete pass in Chromium against live Neon",
+      "observed": "Passed including real 60s timeout",
+      "result": "PASS",
+      "duration_ms": 72000,
+      "evidence": "dashboard/tests/e2e/vault-lifecycle.spec.ts",
+      "severity": "INFO",
+      "remediation_status": "N/A"
+    },
+    {
+      "category": "browser_e2e",
+      "id": "PW-VAULT-PERSISTENCE",
+      "expected": "Generate, import, refresh, storage deletion, and fresh browser context persist in Neon",
+      "observed": "Passed; synthetic keys absent from browser storage",
+      "result": "PASS",
+      "duration_ms": 7400,
+      "evidence": "dashboard/tests/e2e/vault-persistence.spec.ts",
+      "severity": "INFO",
+      "remediation_status": "N/A"
+    },
+    {
+      "category": "browser_e2e",
+      "id": "PW-VAULT-SECURITY",
+      "expected": "Logout revokes session (401), cross-account isolation holds, 503 outage shows error with no fallback",
+      "observed": "Passed",
+      "result": "PASS",
+      "duration_ms": 5900,
+      "evidence": "dashboard/tests/e2e/vault-security.spec.ts",
+      "severity": "INFO",
+      "remediation_status": "N/A"
+    },
+    {
+      "category": "extension_integration",
+      "id": "EXT-SYNC-01",
+      "expected": "Compiled extension activates, registers 19 commands, syncs bidirectionally with dashboard via Neon",
+      "observed": "7/7 checks passed (headless Node vscode stub; Electron GUI skipped — no code CLI on PATH)",
+      "result": "PASS",
+      "duration_ms": 10000,
+      "evidence": "extension/tests/integration-sync.cjs",
+      "severity": "INFO",
+      "remediation_status": "N/A"
+    },
+    {
+      "category": "secret_audit",
+      "id": "SEC-LEAK-01",
+      "expected": "Zero secrets in Git-tracked files, Git history, or built bundles",
+      "observed": "0 matches in git ls-files, git log -p --all, dashboard/dist/assets/*, extension/out/extension.js",
+      "result": "PASS",
+      "duration_ms": null,
+      "evidence": "Regex secret scan",
+      "severity": "INFO",
+      "remediation_status": "N/A"
+    },
+    {
+      "category": "dependency_audit",
+      "id": "DEP-AUDIT-01",
+      "expected": "No broken Python requirements or unreviewed high/critical npm advisories",
+      "observed": "pip check clean; extension 0 vulns; dashboard 3 advisories (vite critical dev-only, es-toolkit high, source-map-js high)",
+      "result": "PASS",
+      "duration_ms": null,
+      "evidence": "pip check + npm audit --omit=dev",
+      "severity": "HIGH",
+      "remediation_status": "DOCUMENTED"
+    },
+    {
+      "category": "manual_pending",
+      "id": "EXT-GUI-01",
+      "expected": "Interactive VS Code Electron GUI extension test",
+      "observed": "code CLI not installed on PATH",
+      "result": "SKIPPED",
+      "duration_ms": null,
+      "evidence": "Environment limitation",
+      "severity": "LOW",
+      "remediation_status": "MANUAL_OPTIONAL"
+    },
+    {
+      "category": "manual_pending",
+      "id": "OAUTH-LIVE-01",
+      "expected": "Interactive Google OAuth browser consent test",
+      "observed": "Requires user Google account interaction; unit/integration OAuth tests passed",
+      "result": "SKIPPED",
+      "duration_ms": null,
+      "evidence": "Environment limitation",
+      "severity": "LOW",
+      "remediation_status": "MANUAL_OPTIONAL"
+    }
+  ]
+}

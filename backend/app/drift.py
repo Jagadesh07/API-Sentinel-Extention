@@ -22,7 +22,28 @@ def analyze_version_drift(
     new_security_findings = security_findings(new_spec)
 
     changed_routes = {f["path"] for f in raw_contract_findings if f.get("path")}
-    consumers = source_consumers(source_dir, changed_routes) if source_dir else []
+    removed_fields_by_route: dict[str, set[str]] = {}
+    route_methods: dict[str, set[str]] = {}
+    for f in raw_contract_findings:
+        ep = f.get("path", "")
+        if not ep:
+            continue
+        if f.get("method"):
+            route_methods.setdefault(ep, set()).add(f["method"])
+        if f.get("title") == "Response field removed":
+            m = re.search(r"Response field '([^']+)'", f.get("detail", ""))
+            if m:
+                removed_fields_by_route.setdefault(ep, set()).add(m.group(1))
+    consumers = (
+        source_consumers(
+            source_dir,
+            changed_routes,
+            removed_fields_by_route=removed_fields_by_route,
+            route_methods=route_methods,
+        )
+        if source_dir
+        else []
+    )
 
     classified_changes: list[dict[str, Any]] = []
 
@@ -33,7 +54,7 @@ def analyze_version_drift(
 
         # Default classification
         classification = "BREAKING"
-        if title in {"Endpoint removed", "HTTP method removed", "Required parameter added", "Response field removed", "Data type changed"}:
+        if title in {"Endpoint removed", "HTTP method removed", "Required parameter added", "Parameter type changed", "Response field removed", "Data type changed"}:
             classification = "BREAKING"
         elif title in {"Response status code removed", "Response structure changed"}:
             classification = "POTENTIALLY_BREAKING"
@@ -41,7 +62,7 @@ def analyze_version_drift(
             classification = "NON_BREAKING"
 
         # Check if consumer is affected
-        matching_consumers = [c for c in consumers if c.get("route") and c["route"] in path]
+        matching_consumers = [c for c in consumers if c.get("route") and c["route"] == path]
 
         classified_changes.append({
             "category": "contract_drift",

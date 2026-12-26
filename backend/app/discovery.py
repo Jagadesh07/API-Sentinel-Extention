@@ -44,12 +44,12 @@ def is_target_allowed(url: str, custom_allowlist: Optional[list[str]] = None) ->
                 else:
                     allowed.add(cleaned)
 
-    if host in allowed:
-        return True, "Target is authorized"
-
-    # Reject cloud metadata and local link-local ranges
+    # Reject cloud metadata and local link-local ranges even if allowlisted accidentally
     if host.startswith("169.254.") or host == "metadata.google.internal":
         return False, "Access to cloud instance metadata services is strictly prohibited"
+
+    if host in allowed:
+        return True, "Target is authorized"
 
     return False, f"Host '{host}' is not in the authorized target allowlist"
 

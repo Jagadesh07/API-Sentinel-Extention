@@ -3,8 +3,11 @@ services:
     build: .
     env_file: .env
     environment:
+      # Non-vault scan history continues using the persistent SQLite volume.
       API_SENTINEL_DATABASE: /data/api_sentinel.db
       API_SENTINEL_ALLOW_PROJECT_SCAN: "false"
+      # DATABASE_URL, DIRECT_DATABASE_URL, and API_SENTINEL_VAULT_KEY are supplied
+      # securely via .env (never hardcoded in Compose or client bundles).
     volumes:
       - api-sentinel-data:/data
     # Deliberately local-only. Publish this through a TLS reverse proxy or a

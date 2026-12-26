@@ -18,10 +18,12 @@ type Finding = {
 type Consumer = {
   file: string;
   line: string;
+  method?: string;
   route: string;
   evidence: string;
   confidence?: string;
   affected_property?: string;
+  property_status?: string;
 };
 
 type Report = {
@@ -52,11 +54,13 @@ type Report = {
 };
 
 type VaultProfile = {
+  id?: number;
   username: string;
   provider: 'google' | 'local';
   email?: string;
   name?: string;
   picture?: string;
+  requires_google_reauth?: boolean;
 };
 
 class SentinelDashboard implements vscode.WebviewViewProvider {
@@ -387,7 +391,8 @@ details[open]>summary .chevron{transform:rotate(90deg)}.finding-detail{border-to
   ` : ''}
   <div class="vault-grid">
     ${!profile ? `<button id="google">Google sign in</button>` : ''}
-    <button id="add">Add encrypted key</button>
+    <button id="add">Import API key</button>
+    <button id="generateKey">Generate key</button>
     <button id="manage">Manage keys</button>
     <button id="expiry">Check expiry</button>
     <button id="secrets">Scan secrets</button>
@@ -411,6 +416,7 @@ const commands = {
   headerGoogle: 'vaultGoogleLogin',
   logout: 'vaultLogout',
   add: 'vaultAddKey',
+  generateKey: 'vaultGenerateKey',
   manage: 'vaultManageKeys',
   expiry: 'vaultCheckExpiry',
   secrets: 'vaultScanSecrets'
@@ -477,13 +483,28 @@ export function activate(context: vscode.ExtensionContext) {
 
   const updateDiagnosticsFromReport = (report: Report) => {
     diagnostics.clear();
+    const byFile = new Map<string, vscode.Diagnostic[]>();
     for (const consumer of report.frontend_impact ?? report.consumers ?? []) {
       if (consumer.file && consumer.line) {
-        const uri = vscode.Uri.file(consumer.file);
         const line = Math.max(0, Number(consumer.line) - 1);
-        const message = `API-Sentinel: Consumer affected by API change (${consumer.route}). ${consumer.affected_property ? 'Property: ' + consumer.affected_property : ''}`;
-        diagnostics.set(uri, [new vscode.Diagnostic(new vscode.Range(line, 0, line, 500), message, vscode.DiagnosticSeverity.Warning)]);
+        let propSuffix = '';
+        if (consumer.affected_property) {
+          if (consumer.property_status === 'removed') {
+            propSuffix = ` Removed property: ${consumer.affected_property}`;
+          } else if (consumer.property_status === 'retained') {
+            propSuffix = ` Route changed (property retained: ${consumer.affected_property})`;
+          } else {
+            propSuffix = ` Property: ${consumer.affected_property}`;
+          }
+        }
+        const message = `API-Sentinel: Consumer affected by API change (${consumer.method ? consumer.method + ' ' : ''}${consumer.route}).${propSuffix}`;
+        const list = byFile.get(consumer.file) ?? [];
+        list.push(new vscode.Diagnostic(new vscode.Range(line, 0, line, 500), message, vscode.DiagnosticSeverity.Warning));
+        byFile.set(consumer.file, list);
       }
+    }
+    for (const [file, items] of byFile.entries()) {
+      diagnostics.set(vscode.Uri.file(file), items);
     }
   };
 
@@ -858,6 +879,43 @@ export function activate(context: vscode.ExtensionContext) {
     }
   }));
 
+  const extractApiError = async (response: Response, fallback: string): Promise<string> => {
+    try {
+      const body = (await response.json()) as { detail?: string };
+      return body.detail || fallback;
+    } catch {
+      return fallback;
+    }
+  };
+
+  const makeIdempotencyKey = () =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `vscode-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+
+  const completeGoogleReauth = async (backend: string, token: string): Promise<boolean> => {
+    const startResp = await fetch(`${backend}/vault/auth/google/reauth/start`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!startResp.ok) {
+      throw new Error(await extractApiError(startResp, 'Google re-verification is unavailable.'));
+    }
+    const start = (await startResp.json()) as { authorization_url: string; state: string };
+    await vscode.env.openExternal(vscode.Uri.parse(start.authorization_url));
+    vscode.window.showInformationMessage('Complete Google re-verification in your browser to reveal the key…');
+    for (let attempt = 0; attempt < 45; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const poll = await fetch(`${backend}/vault/auth/google/poll?state=${encodeURIComponent(start.state)}`);
+      if (!poll.ok) throw new Error(await extractApiError(poll, 'Google re-verification expired or failed.'));
+      const result = (await poll.json()) as { status: string; detail?: string };
+      if (result.status === 'pending') continue;
+      if (result.status === 'complete') return true;
+      throw new Error(result.detail ?? 'Google re-verification failed.');
+    }
+    throw new Error('Google re-verification timed out.');
+  };
+
   context.subscriptions.push(vscode.commands.registerCommand('apiSentinel.vaultAddKey', async () => {
     const token = await vaultToken();
     if (!token) {
@@ -868,20 +926,75 @@ export function activate(context: vscode.ExtensionContext) {
     const name = await vscode.window.showInputBox({ prompt: 'Key name (e.g. Production)', ignoreFocusOut: true });
     const api_key = await vscode.window.showInputBox({ prompt: 'API key secret', password: true, ignoreFocusOut: true });
     if (!provider || !name || !api_key) return;
+    const environment = (await vscode.window.showQuickPick(['production', 'staging', 'development', 'testing'], { placeHolder: 'Select environment' })) || 'production';
     const expiry_date = await vscode.window.showInputBox({ prompt: 'Expiry date (YYYY-MM-DD, optional)', ignoreFocusOut: true });
     const scopes = await vscode.window.showInputBox({ prompt: 'Scopes/permissions (optional)', ignoreFocusOut: true });
+    const description = await vscode.window.showInputBox({ prompt: 'Description (optional)', ignoreFocusOut: true });
     const backend = getBackend();
     try {
-      const response = await fetch(`${backend}/vault/keys`, {
+      const response = await fetch(`${backend}/vault/keys/import`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ provider, name, api_key, expiry_date: expiry_date || null, scopes: scopes || '' })
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'Idempotency-Key': makeIdempotencyKey()
+        },
+        body: JSON.stringify({
+          provider,
+          name,
+          api_key,
+          environment,
+          description: description || '',
+          expiry_date: expiry_date || null,
+          scopes: scopes || ''
+        })
       });
       if (!response.ok) {
-        vscode.window.showErrorMessage('Could not securely store the API key.');
+        if (response.status === 401) {
+          await context.secrets.delete('apiSentinel.vaultToken');
+          dashboard.setProfile(undefined);
+        }
+        vscode.window.showErrorMessage(`API-Sentinel: ${await extractApiError(response, 'Could not securely store the API key.')}`);
         return;
       }
-      vscode.window.showInformationMessage(`${provider} ${name} was encrypted and saved to the vault.`);
+      vscode.window.showInformationMessage(`${provider} ${name} was encrypted and committed to the vault database.`);
+    } catch (err) {
+      vscode.window.showErrorMessage(`API-Sentinel: ${formatBackendError(err, backend)}`);
+    }
+  }));
+
+  context.subscriptions.push(vscode.commands.registerCommand('apiSentinel.vaultGenerateKey', async () => {
+    const token = await vaultToken();
+    if (!token) {
+      vscode.window.showWarningMessage('Sign in to the API-Sentinel vault first.');
+      return;
+    }
+    const name = await vscode.window.showInputBox({ prompt: 'Internal API-Sentinel key name', ignoreFocusOut: true });
+    if (!name) return;
+    const environment = (await vscode.window.showQuickPick(['production', 'staging', 'development', 'testing'], { placeHolder: 'Select environment' })) || 'production';
+    const expiry_date = await vscode.window.showInputBox({ prompt: 'Expiry date (YYYY-MM-DD, optional)', ignoreFocusOut: true });
+    const backend = getBackend();
+    try {
+      const response = await fetch(`${backend}/vault/keys/generate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'Idempotency-Key': makeIdempotencyKey()
+        },
+        body: JSON.stringify({ provider: 'API-Sentinel', name, environment, expiry_date: expiry_date || null })
+      });
+      if (!response.ok) {
+        vscode.window.showErrorMessage(`API-Sentinel: ${await extractApiError(response, 'Could not generate internal API key.')}`);
+        return;
+      }
+      const created = (await response.json()) as { api_key?: string; name: string };
+      if (created.api_key) {
+        await vscode.env.clipboard.writeText(created.api_key);
+        vscode.window.showWarningMessage(`Generated internal key "${created.name}" saved to vault and copied to clipboard. Clear clipboard after saving.`);
+      } else {
+        vscode.window.showInformationMessage(`Internal key "${created.name}" saved to vault.`);
+      }
     } catch (err) {
       vscode.window.showErrorMessage(`API-Sentinel: ${formatBackendError(err, backend)}`);
     }
@@ -897,31 +1010,144 @@ export function activate(context: vscode.ExtensionContext) {
     try {
       const response = await fetch(`${backend}/vault/keys`, { headers: { Authorization: `Bearer ${token}` } });
       if (!response.ok) {
-        vscode.window.showErrorMessage('Could not load vault keys.');
+        if (response.status === 401) {
+          await context.secrets.delete('apiSentinel.vaultToken');
+          dashboard.setProfile(undefined);
+        }
+        vscode.window.showErrorMessage(`API-Sentinel: ${await extractApiError(response, 'Could not load vault keys.')}`);
         return;
       }
-      const keys = (await response.json()) as { id: number; provider: string; name: string; masked_key: string; status: string }[];
-      const selected = await vscode.window.showQuickPick(keys.map(k => ({ label: `${k.provider}: ${k.name}`, description: `${k.masked_key} · ${k.status}`, key: k })), { placeHolder: 'Select a masked API key to manage' });
-      if (!selected) return;
-      const action = await vscode.window.showQuickPick(['Reveal and copy', 'Delete'], { placeHolder: `${selected.key.provider} ${selected.key.name}` });
-      if (action === 'Delete') {
-        const confirm = await vscode.window.showWarningMessage(`Delete ${selected.key.name}?`, { modal: true }, 'Delete');
-        if (confirm === 'Delete') {
-          await fetch(`${backend}/vault/keys/${selected.key.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
-          vscode.window.showInformationMessage('Vault key deleted.');
-        }
+      const keys = (await response.json()) as {
+        id: number;
+        provider: string;
+        name: string;
+        description?: string;
+        environment?: string;
+        key_origin?: string;
+        scopes?: string;
+        expiry_date?: string | null;
+        masked_key: string;
+        masked_identifier?: string;
+        status: string;
+      }[];
+      if (!keys.length) {
+        vscode.window.showInformationMessage('No API keys stored in the vault yet.');
+        return;
       }
-      if (action === 'Reveal and copy') {
-        const password = await vscode.window.showInputBox({ prompt: 'Re-enter vault password to reveal', password: true });
-        if (!password) return;
-        const reauth = await fetch(`${backend}/vault/auth/reauth`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ username: '', password }) });
-        if (!reauth.ok) {
-          vscode.window.showErrorMessage('Re-authentication failed.');
+      const selected = await vscode.window.showQuickPick(
+        keys.map(k => ({
+          label: `${k.provider}: ${k.name}`,
+          description: `${k.masked_identifier || k.masked_key} · ${k.environment || 'production'} · ${k.status}`,
+          key: k
+        })),
+        { placeHolder: 'Select a masked API key to manage' }
+      );
+      if (!selected) return;
+      const options = selected.key.status === 'REVOKED'
+        ? ['Edit metadata', 'Delete']
+        : ['Reveal and copy', 'Edit metadata', 'Rotate', 'Revoke', 'Delete'];
+      const action = await vscode.window.showQuickPick(options, { placeHolder: `${selected.key.provider} ${selected.key.name}` });
+      if (!action) return;
+
+      if (action === 'Edit metadata') {
+        const name = await vscode.window.showInputBox({ prompt: 'Key name', value: selected.key.name, ignoreFocusOut: true });
+        if (!name) return;
+        const description = await vscode.window.showInputBox({ prompt: 'Description', value: selected.key.description || '', ignoreFocusOut: true });
+        const scopes = await vscode.window.showInputBox({ prompt: 'Scopes', value: selected.key.scopes || '', ignoreFocusOut: true });
+        const expiry_date = await vscode.window.showInputBox({ prompt: 'Expiry date (YYYY-MM-DD, blank to clear)', value: selected.key.expiry_date || '', ignoreFocusOut: true });
+        const patchResp = await fetch(`${backend}/vault/keys/${selected.key.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ name, description: description ?? '', scopes: scopes ?? '', expiry_date: expiry_date || null })
+        });
+        if (!patchResp.ok) {
+          vscode.window.showErrorMessage(`API-Sentinel: ${await extractApiError(patchResp, 'Could not update vault key.')}`);
           return;
         }
-        const reveal = await fetch(`${backend}/vault/keys/${selected.key.id}/reveal`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+        vscode.window.showInformationMessage('Vault key updated in database.');
+        return;
+      }
+
+      if (action === 'Revoke') {
+        const confirm = await vscode.window.showWarningMessage(`Revoke ${selected.key.name}? Revoked keys cannot be revealed or rotated.`, { modal: true }, 'Revoke');
+        if (confirm !== 'Revoke') return;
+        const revResp = await fetch(`${backend}/vault/keys/${selected.key.id}/revoke`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (!revResp.ok) {
+          vscode.window.showErrorMessage(`API-Sentinel: ${await extractApiError(revResp, 'Could not revoke vault key.')}`);
+          return;
+        }
+        vscode.window.showInformationMessage('Vault key revoked.');
+        return;
+      }
+
+      if (action === 'Rotate') {
+        let payload: Record<string, string> = {};
+        if (selected.key.key_origin !== 'generated') {
+          const replacement = await vscode.window.showInputBox({ prompt: `Enter replacement API key from ${selected.key.provider}`, password: true, ignoreFocusOut: true });
+          if (!replacement) return;
+          payload = { api_key: replacement };
+        }
+        const rotResp = await fetch(`${backend}/vault/keys/${selected.key.id}/rotate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify(payload)
+        });
+        if (!rotResp.ok) {
+          vscode.window.showErrorMessage(`API-Sentinel: ${await extractApiError(rotResp, 'Could not rotate vault key.')}`);
+          return;
+        }
+        const rotated = (await rotResp.json()) as { api_key?: string; name: string };
+        if (rotated.api_key) {
+          await vscode.env.clipboard.writeText(rotated.api_key);
+          vscode.window.showWarningMessage(`Rotated "${rotated.name}" and copied new secret to clipboard.`);
+        } else {
+          vscode.window.showInformationMessage(`Rotated "${rotated.name}" in vault database.`);
+        }
+        return;
+      }
+
+      if (action === 'Delete') {
+        const confirm = await vscode.window.showWarningMessage(`Permanently delete ${selected.key.name}?`, { modal: true }, 'Delete');
+        if (confirm !== 'Delete') return;
+        const delResp = await fetch(`${backend}/vault/keys/${selected.key.id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (!delResp.ok) {
+          vscode.window.showErrorMessage(`API-Sentinel: ${await extractApiError(delResp, 'Could not delete vault key.')}`);
+          return;
+        }
+        vscode.window.showInformationMessage('Vault key permanently deleted.');
+        return;
+      }
+
+      if (action === 'Reveal and copy') {
+        const meResp = await fetch(`${backend}/vault/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
+        const profile = meResp.ok ? ((await meResp.json()) as VaultProfile) : undefined;
+        if (profile?.requires_google_reauth) {
+          await completeGoogleReauth(backend, token);
+        } else {
+          const password = await vscode.window.showInputBox({ prompt: 'Re-enter vault password to reveal', password: true });
+          if (!password) return;
+          const reauth = await fetch(`${backend}/vault/auth/reauth`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ username: '', password })
+          });
+          if (!reauth.ok) {
+            vscode.window.showErrorMessage(`API-Sentinel: ${await extractApiError(reauth, 'Re-authentication failed.')}`);
+            return;
+          }
+        }
+        const reveal = await fetch(`${backend}/vault/keys/${selected.key.id}/reveal`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
         if (!reveal.ok) {
-          vscode.window.showErrorMessage('Could not reveal vault key.');
+          vscode.window.showErrorMessage(`API-Sentinel: ${await extractApiError(reveal, 'Could not reveal vault key.')}`);
           return;
         }
         const val = ((await reveal.json()) as { api_key: string }).api_key;

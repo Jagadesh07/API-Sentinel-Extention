@@ -156,8 +156,18 @@ def reconcile_spec_with_runtime(
                 # Data type mismatch
                 for key in observed_keys.intersection(documented_keys):
                     val = resp_body[key]
+                    if val is None:
+                        continue
                     exp_type = expected_props[key].get("type")
-                    if exp_type == "integer" and not isinstance(val, int) and val is not None:
+                    type_mismatch = (
+                        (exp_type == "integer" and (isinstance(val, bool) or not isinstance(val, int)))
+                        or (exp_type == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))))
+                        or (exp_type == "string" and not isinstance(val, str))
+                        or (exp_type == "boolean" and not isinstance(val, bool))
+                        or (exp_type == "array" and not isinstance(val, list))
+                        or (exp_type == "object" and not isinstance(val, dict))
+                    )
+                    if type_mismatch:
                         mismatches.append({
                             "type": "SPEC_RUNTIME_MISMATCH",
                             "subtype": "DATA_TYPE_MISMATCH",
@@ -167,9 +177,9 @@ def reconcile_spec_with_runtime(
                             "endpoint": endpoint_path,
                             "method": method,
                             "title": f"Data type mismatch for response field '{key}'",
-                            "specification_expectation": f"Field '{key}' is expected to be integer",
+                            "specification_expectation": f"Field '{key}' is expected to be {exp_type}",
                             "observed_behavior": f"Field '{key}' has runtime type {type(val).__name__}",
-                            "evidence": {"field": key, "expected_type": "integer", "actual_type": type(val).__name__},
+                            "evidence": {"field": key, "expected_type": exp_type, "actual_type": type(val).__name__},
                             "remediation": "Ensure backend serializes field as the documented data type."
                         })
 

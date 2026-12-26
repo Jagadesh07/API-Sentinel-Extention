@@ -57,3 +57,14 @@ def test_finding_correlation_and_explainable_risk():
     assert "HIGH because" in user_finding["risk_explanation"]
     assert user_finding["has_runtime_confirmation"] is True
     assert user_finding["has_frontend_impact"] is True
+
+
+def test_correlation_preserves_distinct_drift_findings_and_exact_route_match():
+    drift_changes = [
+        {"endpoint": "/users", "classification": "BREAKING", "title": "Required parameter added", "detail": "page required", "severity": "HIGH", "consumers": []},
+        {"endpoint": "/users", "classification": "BREAKING", "title": "Response field removed", "detail": "email removed", "severity": "HIGH", "consumers": []},
+    ]
+    consumers = [{"file": "users.ts", "line": "9", "route": "/users/{id}", "confidence": "MEDIUM"}]
+    correlated = correlate_all_findings([], drift_changes, [], [], consumers)
+    assert len(correlated) == 2
+    assert all(f["has_frontend_impact"] is False for f in correlated)

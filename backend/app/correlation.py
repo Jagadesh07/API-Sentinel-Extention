@@ -34,7 +34,8 @@ def correlate_all_findings(
         cat = sf.get("category", "specification_security")
         key = get_key(ep, method, cat)
 
-        f_id = f"VULN-{hashlib.md5(f'{key}:{sf.get('title')}'.encode()).hexdigest()[:8]}"
+        sf_title = sf.get("title")
+        f_id = f"VULN-{hashlib.md5(f'{key}:{sf_title}'.encode()).hexdigest()[:8]}"
         correlated_map[key] = {
             "id": f_id,
             "category": cat,
@@ -82,7 +83,8 @@ def correlate_all_findings(
                 })
                 correlated_map[spec_key]["risk_factors"].append(f"Runtime confirmed: {rm.get('title')}")
             else:
-                f_id = f"VULN-{hashlib.md5(f'{key}:{rm.get('title')}'.encode()).hexdigest()[:8]}"
+                rm_title = rm.get("title")
+                f_id = f"VULN-{hashlib.md5(f'{key}:{rm_title}'.encode()).hexdigest()[:8]}"
                 correlated_map[key] = {
                     "id": f_id,
                     "category": cat,
@@ -105,9 +107,11 @@ def correlate_all_findings(
     for df in drift_changes:
         ep = df.get("endpoint", "")
         classification = df.get("classification", "NON_BREAKING")
-        key = get_key(ep, "*", "contract_drift")
-
-        f_id = f"VULN-{hashlib.md5(f'{key}:{df.get('title')}'.encode()).hexdigest()[:8]}"
+        df_title = df.get("title") or ""
+        df_detail = df.get("detail") or ""
+        # Deduplicate identical mutations while preserving distinct drift findings on the same endpoint
+        key = get_key(ep, "*", f"contract_drift:{df_title}:{hashlib.md5(df_detail.encode()).hexdigest()[:6]}")
+        f_id = f"VULN-{hashlib.md5(f'{key}:{df_title}'.encode()).hexdigest()[:8]}"
         matching_consumers = df.get("consumers", [])
 
         entry = {
@@ -138,7 +142,7 @@ def correlate_all_findings(
     for c in consumers:
         route = c.get("route", "")
         for key, entry in correlated_map.items():
-            if entry["endpoint"] and entry["endpoint"] in route:
+            if entry["endpoint"] and entry["endpoint"] == route:
                 entry["has_frontend_impact"] = True
                 if "frontend_consumer" not in entry["sources"]:
                     entry["sources"].append("frontend_consumer")
