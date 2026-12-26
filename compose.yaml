@@ -1,0 +1,17 @@
+services:
+  api-sentinel:
+    build: .
+    env_file: .env
+    environment:
+      API_SENTINEL_DATABASE: /data/api_sentinel.db
+      API_SENTINEL_ALLOW_PROJECT_SCAN: "false"
+    volumes:
+      - api-sentinel-data:/data
+    # Deliberately local-only. Publish this through a TLS reverse proxy or a
+    # private VPN gateway; do not expose port 8000 directly to the internet.
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+
+volumes:
+  api-sentinel-data:

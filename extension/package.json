@@ -1,0 +1,25 @@
+{
+  "name": "api-sentinel", "displayName": "API-Sentinel", "publisher": "api-sentinel-student", "version": "0.1.4", "engines": {"vscode": "^1.90.0"}, "categories": ["Other"], "main": "./out/extension.js",
+  "contributes": {"commands": [
+    {"command":"apiSentinel.scan","title":"API-Sentinel: Scan Demo"},
+    {"command":"apiSentinel.discoverApi","title":"API-Sentinel: Discover API"},
+    {"command":"apiSentinel.analyzeSpec","title":"API-Sentinel: Analyze Specification"},
+    {"command":"apiSentinel.generateInputs","title":"API-Sentinel: Generate Test Cases"},
+    {"command":"apiSentinel.analyzeDependencies","title":"API-Sentinel: Analyze Dependencies"},
+    {"command":"apiSentinel.runRuntimeTests","title":"API-Sentinel: Run Safe Runtime Tests"},
+    {"command":"apiSentinel.reconcileSpec","title":"API-Sentinel: Compare Specification With Runtime"},
+    {"command":"apiSentinel.fullScan","title":"API-Sentinel: Run Full Security Scan"},
+    {"command":"apiSentinel.scanUrl","title":"API-Sentinel: Scan API URL"},
+    {"command":"apiSentinel.cancelScan","title":"API-Sentinel: Cancel Active Scan"},
+    {"command":"apiSentinel.vaultRegister","title":"API-Sentinel: Create Vault Account"},
+    {"command":"apiSentinel.vaultLogin","title":"API-Sentinel: Vault Sign In"},
+    {"command":"apiSentinel.vaultGoogleLogin","title":"API-Sentinel: Sign In with Google"},
+    {"command":"apiSentinel.vaultLogout","title":"API-Sentinel: Sign Out"},
+    {"command":"apiSentinel.vaultAddKey","title":"API-Sentinel: Add API Key"},
+    {"command":"apiSentinel.vaultManageKeys","title":"API-Sentinel: Manage API Keys"},
+    {"command":"apiSentinel.vaultCheckExpiry","title":"API-Sentinel: Check API Key Expiry"},
+    {"command":"apiSentinel.vaultScanSecrets","title":"API-Sentinel: Scan Project Secrets"}
+  ], "viewsContainers":{"activitybar":[{"id":"apiSentinel","title":"API-Sentinel","icon":"resources/shield.svg"}]},"views":{"apiSentinel":[{"id":"apiSentinel.findings","name":"Security Overview","type":"webview"}]},"configuration":{"title":"API-Sentinel","properties":{"apiSentinel.backendUrl":{"type":"string","default":"http://localhost:8000","description":"API-Sentinel backend URL. Use an HTTPS URL for a shared vault."}}}},
+  "scripts":{"compile":"tsc -p .","watch":"tsc -watch -p .","package":"npx @vscode/vsce package --allow-missing-repository"}, "devDependencies":{"@types/node":"^20.0.0","@types/vscode":"^1.90.0","typescript":"^5.6.0"}
+}
+
