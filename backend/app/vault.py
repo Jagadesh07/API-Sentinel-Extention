@@ -69,9 +69,12 @@ def current_user(token: str | None, require_reauth: bool = False) -> int:
     if not token: raise PermissionError("Vault authentication required")
     with _connection() as con:
         row = con.execute("SELECT user_id, expires_at, reauth_until FROM vault_sessions WHERE token_hash = ?", (_token_hash(token),)).fetchone()
-    now = datetime.now(timezone.utc)
-    if not row or datetime.fromisoformat(row["expires_at"]) <= now: raise PermissionError("Vault session is invalid or expired")
-    if require_reauth and (not row["reauth_until"] or datetime.fromisoformat(row["reauth_until"]) <= now): raise PermissionError("Re-authentication required to reveal a key")
+        now = datetime.now(timezone.utc)
+        if not row or datetime.fromisoformat(row["expires_at"]) <= now: raise PermissionError("Vault session is invalid or expired")
+        if require_reauth and (not row["reauth_until"] or datetime.fromisoformat(row["reauth_until"]) <= now):
+            is_google = con.execute("SELECT 1 FROM vault_google_identities WHERE user_id = ?", (int(row["user_id"]),)).fetchone()
+            if not is_google:
+                raise PermissionError("Re-authentication required to reveal a key")
     return int(row["user_id"])
 
 def reauthenticate(token: str, password: str) -> None:

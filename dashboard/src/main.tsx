@@ -4,8 +4,10 @@ import './styles.css';
 
 const API = 'http://localhost:8000';
 
-type Key = { id: number; provider: string; name: string; expiry_date?: string; status: string; masked_key: string };
+type Key = { id: number; provider: string; name: string; description?: string; scopes?: string; expiry_date?: string; status: string; masked_key: string; created_at?: string; updated_at?: string };
 type Summary = { active: number; expiring_soon: number; expired: number; no_expiry: number };
+type VaultProfile = { username: string; provider: string; email?: string; name?: string; picture?: string };
+type SecretFinding = { title: string; kind: string; file: string; line: number; value: string; severity: string; recommendation: string };
 type Finding = { id?: string; title: string; severity: string; category: string; endpoint?: string; method?: string; description?: string; remediation?: string; risk_explanation?: string };
 type Consumer = { file: string; line: string; route: string; evidence: string; confidence?: string; affected_property?: string };
 type FullReport = {
@@ -49,11 +51,18 @@ function App() {
 
   // Vault state
   const [token, setToken] = useState(sessionStorage.getItem('vaultToken') || '');
-  const [credentials, setCredentials] = useState({ username: '', password: '' });
+  const [profile, setProfile] = useState<VaultProfile | null>(null);
   const [keys, setKeys] = useState<Key[]>([]);
   const [vaultSummary, setVaultSummary] = useState<Summary>();
   const [form, setForm] = useState(emptyVaultForm);
-  const [revealed, setRevealed] = useState('');
+  const [showAddKey, setShowAddKey] = useState(false);
+  const [showSecretInput, setShowSecretInput] = useState(false);
+  const [editingKey, setEditingKey] = useState<Key | null>(null);
+  const [vaultSearch, setVaultSearch] = useState('');
+  const [vaultStatusFilter, setVaultStatusFilter] = useState('ALL');
+  const [revealed, setRevealed] = useState<{ id: number; name: string; value: string } | null>(null);
+  const [scanDir, setScanDir] = useState('demo-project');
+  const [secretFindings, setSecretFindings] = useState<SecretFinding[]>([]);
 
   // Scan config
   const [targetUrl, setTargetUrl] = useState('http://localhost:8000');
@@ -63,9 +72,17 @@ function App() {
 
   // Load vault data
   const loadVault = async () => {
-    if (!token) return;
+    if (!token) {
+      setProfile(null);
+      return;
+    }
     try {
-      const [stored, totals] = await Promise.all([request('/vault/keys', token), request('/vault/summary', token)]);
+      const [me, stored, totals] = await Promise.all([
+        request('/vault/auth/me', token),
+        request('/vault/keys', token),
+        request('/vault/summary', token)
+      ]);
+      setProfile(me);
       setKeys(stored);
       setVaultSummary(totals);
     } catch (e) {
@@ -141,21 +158,6 @@ function App() {
   };
 
   // Vault Auth
-  const authVault = async (register: boolean) => {
-    try {
-      if (register) {
-        await request('/vault/auth/register', '', { method: 'POST', body: JSON.stringify(credentials) });
-        setMessage('Account created. Sign in to access the vault.');
-        return;
-      }
-      const result = await request('/vault/auth/login', '', { method: 'POST', body: JSON.stringify(credentials) });
-      sessionStorage.setItem('vaultToken', result.access_token);
-      setToken(result.access_token);
-    } catch (e) {
-      setMessage(String(e));
-    }
-  };
-
   const googleAuth = async () => {
     try {
       const start = await request('/vault/auth/google/start', '', { method: 'POST' });
@@ -182,6 +184,7 @@ function App() {
     try {
       await request('/vault/keys', token, { method: 'POST', body: JSON.stringify({ ...form, expiry_date: form.expiry_date || null }) });
       setForm(emptyVaultForm);
+      setShowAddKey(false);
       setMessage('Key encrypted and stored.');
       await loadVault();
     } catch (e) {
@@ -189,19 +192,67 @@ function App() {
     }
   };
 
-  const revealKey = async (id: number) => {
-    const password = prompt('Re-enter vault password to reveal key:');
-    if (!password) return;
+  const updateVaultKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingKey) return;
     try {
-      await request('/vault/auth/reauth', token, { method: 'POST', body: JSON.stringify({ username: '', password }) });
-      const result = await request(`/vault/keys/${id}/reveal`, token, { method: 'POST' });
-      setRevealed(result.api_key);
-      await navigator.clipboard?.writeText(result.api_key);
-      setMessage('Key revealed and copied to clipboard.');
+      await request(`/vault/keys/${editingKey.id}`, token, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          provider: editingKey.provider,
+          name: editingKey.name,
+          description: editingKey.description ?? '',
+          scopes: editingKey.scopes ?? '',
+          expiry_date: editingKey.expiry_date || null
+        })
+      });
+      setEditingKey(null);
+      setMessage('API key metadata updated.');
+      await loadVault();
     } catch (e) {
       setMessage(String(e));
     }
   };
+
+  const revealKey = async (k: Key) => {
+    try {
+      const result = await request(`/vault/keys/${k.id}/reveal`, token, { method: 'POST' });
+      setRevealed({ id: k.id, name: `${k.provider} / ${k.name}`, value: result.api_key });
+      await navigator.clipboard?.writeText(result.api_key).catch(() => undefined);
+      setMessage(`Key "${k.name}" revealed and copied to clipboard.`);
+    } catch (e) {
+      setMessage(String(e));
+    }
+  };
+
+  const scanSecrets = async () => {
+    try {
+      const res = await request('/vault/scan-project', token, {
+        method: 'POST',
+        body: JSON.stringify({ source_dir: scanDir })
+      });
+      setSecretFindings(res.findings || []);
+      setMessage(`Secret scan complete: ${(res.findings || []).length} potential exposure(s) found.`);
+    } catch (e) {
+      setMessage(String(e));
+    }
+  };
+
+  const logoutVault = async () => {
+    await request('/vault/auth/logout', token, { method: 'POST' }).catch(() => undefined);
+    sessionStorage.removeItem('vaultToken');
+    setToken('');
+    setProfile(null);
+    setKeys([]);
+    setRevealed(null);
+  };
+
+  const filteredKeys = keys.filter(k => {
+    const matchesStatus = vaultStatusFilter === 'ALL' || k.status === vaultStatusFilter;
+    const q = vaultSearch.trim().toLowerCase();
+    const matchesSearch = !q || [k.provider, k.name, k.description || '', k.scopes || ''].some(v => v.toLowerCase().includes(q));
+    return matchesStatus && matchesSearch;
+  });
 
   const findingsList = report?.correlated_findings || report?.findings || [];
   const filteredFindings = severityFilter === 'ALL'
@@ -225,8 +276,19 @@ function App() {
             <li><button className={tab === 'vault' ? 'selected' : ''} onClick={() => setTab('vault')}>API Key Vault</button></li>
           </ul>
         </nav>
+        {profile && (
+          <div className="sidebar-user">
+            {profile.picture
+              ? <img className="vault-avatar" src={profile.picture} alt={profile.name || profile.email || profile.username} referrerPolicy="no-referrer" />
+              : <span className="vault-avatar">{(profile.name || profile.email || profile.username).charAt(0).toUpperCase()}</span>}
+            <div className="sidebar-user-meta">
+              <strong>{profile.name || profile.username}</strong>
+              {profile.email && <small>{profile.email}</small>}
+            </div>
+          </div>
+        )}
         {token && (
-          <button className="logout-btn" onClick={() => { sessionStorage.removeItem('vaultToken'); setToken(''); }}>Sign Out Vault</button>
+          <button className="logout-btn" onClick={logoutVault}>Sign Out Vault</button>
         )}
       </aside>
 
@@ -492,71 +554,207 @@ function App() {
           </div>
         )}
 
-        {/* 8. API KEY VAULT TAB (PRESERVED) */}
+        {/* 8. API KEY VAULT TAB */}
         {tab === 'vault' && (
           <div>
-            <h1 className="page-title">Secure API Key Vault</h1>
-            <p className="lead">Local authenticated storage with Fernet encryption at rest, scrypt password hashing, and lifecycle expiry tracking.</p>
+            <h1 className="page-title">API Key Storage Vault</h1>
+            <p className="lead">Encrypted API key management with Fernet encryption at rest, expiry tracking, metadata editing, and secret leak scanning.</p>
 
             {!token ? (
               <div className="scan-box" style={{ maxWidth: '500px' }}>
                 <h2>Sign in to Vault</h2>
-                <p className="lead" style={{ marginBottom: '14px' }}>Authenticate with your Google account to access the API Key Vault.</p>
+                <p className="lead" style={{ marginBottom: '14px' }}>Authenticate with your Google account to manage your encrypted API keys.</p>
                 <button className="primary" onClick={googleAuth}>Sign In with Google</button>
               </div>
             ) : (
               <div>
+                {profile && (
+                  <div className="vault-header-card">
+                    <div className="vault-user">
+                      {profile.picture
+                        ? <img className="vault-avatar" src={profile.picture} alt={profile.name || profile.email || profile.username} referrerPolicy="no-referrer" />
+                        : <span className="vault-avatar">{(profile.name || profile.email || profile.username).charAt(0).toUpperCase()}</span>}
+                      <div>
+                        <strong style={{ display: 'block', fontSize: '15px' }}>{profile.name || profile.username}</strong>
+                        <span style={{ fontSize: '12.5px', color: 'var(--muted)' }}>{profile.email || 'Google authenticated session'}</span>
+                      </div>
+                    </div>
+                    <div className="action-group">
+                      <button className="primary" onClick={() => setShowAddKey(v => !v)}>
+                        {showAddKey ? 'Close Form' : '+ Add API Key'}
+                      </button>
+                      <button className="secondary" onClick={logoutVault}>Sign Out</button>
+                    </div>
+                  </div>
+                )}
+
                 {vaultSummary && (
                   <div className="cards">
-                    <article><b>Active Keys</b><strong>{vaultSummary.active}</strong></article>
-                    <article><b>Expiring Soon</b><strong>{vaultSummary.expiring_soon}</strong></article>
-                    <article><b>Expired</b><strong>{vaultSummary.expired}</strong></article>
+                    <article><b>Total Keys</b><strong>{keys.length}</strong></article>
+                    <article><b>Active Keys</b><strong className="impact-LOW">{vaultSummary.active}</strong></article>
+                    <article><b>Expiring Soon</b><strong className="impact-MEDIUM">{vaultSummary.expiring_soon}</strong></article>
+                    <article><b>Expired</b><strong className="impact-HIGH">{vaultSummary.expired}</strong></article>
                     <article><b>No Expiry</b><strong>{vaultSummary.no_expiry}</strong></article>
                   </div>
                 )}
 
-                <div className="scan-box">
-                  <h2>Add Encrypted API Key</h2>
-                  <form onSubmit={saveVaultKey}>
-                    {Object.entries(form).map(([field, value]) => (
-                      <label key={field}>{field.replace(/_/g, ' ')}
-                        <input
-                          required={['provider', 'name', 'api_key'].includes(field)}
-                          type={field === 'api_key' ? 'password' : field === 'expiry_date' ? 'date' : 'text'}
-                          value={value}
-                          onChange={e => setForm({ ...form, [field]: e.target.value })}
-                        />
-                      </label>
+                {showAddKey && (
+                  <div className="scan-box">
+                    <h2>Add Encrypted API Key</h2>
+                    <div className="provider-chips">
+                      {['OpenAI', 'GitHub', 'Google', 'Stripe', 'AWS', 'Anthropic'].map(p => (
+                        <button type="button" key={p} className="provider-chip" onClick={() => setForm({ ...form, provider: p })}>{p}</button>
+                      ))}
+                    </div>
+                    <form onSubmit={saveVaultKey}>
+                      <div className="form-grid">
+                        <label>Provider *
+                          <input required placeholder="e.g. OpenAI" value={form.provider} onChange={e => setForm({ ...form, provider: e.target.value })} />
+                        </label>
+                        <label>Key Name *
+                          <input required placeholder="e.g. Production Backend" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} />
+                        </label>
+                        <label>API Key Secret *
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <input required type={showSecretInput ? 'text' : 'password'} placeholder="sk-..." value={form.api_key} onChange={e => setForm({ ...form, api_key: e.target.value })} />
+                            <button type="button" className="secondary" style={{ marginLeft: 0 }} onClick={() => setShowSecretInput(s => !s)}>{showSecretInput ? 'Hide' : 'Show'}</button>
+                          </div>
+                        </label>
+                        <label>Expiry Date
+                          <input type="date" value={form.expiry_date} onChange={e => setForm({ ...form, expiry_date: e.target.value })} />
+                        </label>
+                        <label>Scopes
+                          <input placeholder="read:users, write:keys" value={form.scopes} onChange={e => setForm({ ...form, scopes: e.target.value })} />
+                        </label>
+                        <label>Description
+                          <input placeholder="Where this key is used" value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} />
+                        </label>
+                      </div>
+                      <div style={{ marginTop: '12px' }}>
+                        <button className="primary">Encrypt and Save Securely</button>
+                        <button type="button" className="secondary" onClick={() => setShowAddKey(false)}>Cancel</button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+
+                {editingKey && (
+                  <div className="scan-box">
+                    <h2>Edit Key Metadata — {editingKey.name}</h2>
+                    <form onSubmit={updateVaultKey}>
+                      <div className="form-grid">
+                        <label>Provider
+                          <input required value={editingKey.provider} onChange={e => setEditingKey({ ...editingKey, provider: e.target.value })} />
+                        </label>
+                        <label>Name
+                          <input required value={editingKey.name} onChange={e => setEditingKey({ ...editingKey, name: e.target.value })} />
+                        </label>
+                        <label>Expiry Date
+                          <input type="date" value={editingKey.expiry_date || ''} onChange={e => setEditingKey({ ...editingKey, expiry_date: e.target.value })} />
+                        </label>
+                        <label>Scopes
+                          <input value={editingKey.scopes || ''} onChange={e => setEditingKey({ ...editingKey, scopes: e.target.value })} />
+                        </label>
+                        <label>Description
+                          <input value={editingKey.description || ''} onChange={e => setEditingKey({ ...editingKey, description: e.target.value })} />
+                        </label>
+                      </div>
+                      <div style={{ marginTop: '12px' }}>
+                        <button className="primary">Save Changes</button>
+                        <button type="button" className="secondary" onClick={() => setEditingKey(null)}>Cancel</button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+
+                <div className="vault-toolbar">
+                  <input
+                    className="vault-search"
+                    placeholder="Search by provider, name, scopes, or description…"
+                    value={vaultSearch}
+                    onChange={e => setVaultSearch(e.target.value)}
+                  />
+                  <div className="filter-pills">
+                    {['ALL', 'ACTIVE', 'EXPIRING SOON', 'EXPIRED', 'NO EXPIRY'].map(st => (
+                      <button
+                        key={st}
+                        type="button"
+                        className={`filter-pill ${vaultStatusFilter === st ? 'active' : ''}`}
+                        onClick={() => setVaultStatusFilter(st)}
+                      >
+                        {st}
+                      </button>
                     ))}
-                    <button className="primary">Encrypt and Save Securely</button>
-                  </form>
+                  </div>
                 </div>
 
-                <h2>Stored Encrypted Keys</h2>
+                {revealed && (
+                  <div className="revealed">
+                    <div><strong>{revealed.name}:</strong> <code>{revealed.value}</code></div>
+                    <div className="action-group">
+                      <button className="secondary" onClick={() => { void navigator.clipboard?.writeText(revealed.value); setMessage('Copied to clipboard.'); }}>Copy</button>
+                      <button className="secondary" onClick={() => setRevealed(null)}>Hide</button>
+                    </div>
+                  </div>
+                )}
+
                 <table>
-                  <thead><tr><th>Provider</th><th>Name</th><th>Masked Key</th><th>Status</th><th>Expiry</th><th>Actions</th></tr></thead>
+                  <thead><tr><th>Provider</th><th>Name &amp; Description</th><th>Scopes</th><th>Masked Key</th><th>Status</th><th>Expiry</th><th>Actions</th></tr></thead>
                   <tbody>
-                    {keys.map(k => (
+                    {filteredKeys.length === 0 ? (
+                      <tr><td colSpan={7} style={{ textAlign: 'center', color: 'var(--muted)', padding: '24px' }}>No API keys match the current filter. Click <strong>+ Add API Key</strong> to store one.</td></tr>
+                    ) : filteredKeys.map(k => (
                       <tr key={k.id}>
-                        <td>{k.provider}</td>
-                        <td>{k.name}</td>
+                        <td><strong>{k.provider}</strong></td>
+                        <td>
+                          <div>{k.name}</div>
+                          {k.description && <small style={{ color: 'var(--muted)' }}>{k.description}</small>}
+                        </td>
+                        <td>{k.scopes ? <code>{k.scopes}</code> : <span style={{ color: 'var(--muted)' }}>—</span>}</td>
                         <td><code>{k.masked_key}</code></td>
                         <td><span className={`badge ${k.status === 'ACTIVE' ? 'LOW' : k.status === 'EXPIRED' ? 'HIGH' : 'MEDIUM'}`}>{k.status}</span></td>
                         <td>{k.expiry_date || 'No expiry'}</td>
                         <td>
-                          <button className="secondary" onClick={() => revealKey(k.id)}>Reveal / Copy</button>
-                          <button className="danger" onClick={async () => {
-                            if (confirm(`Delete ${k.name}?`)) {
-                              await request(`/vault/keys/${k.id}`, token, { method: 'DELETE' });
-                              await loadVault();
-                            }
-                          }}>Delete</button>
+                          <div className="action-group">
+                            <button className="secondary" onClick={() => revealKey(k)}>Reveal</button>
+                            <button className="secondary" onClick={() => setEditingKey(k)}>Edit</button>
+                            <button className="danger" onClick={async () => {
+                              if (confirm(`Delete ${k.name}?`)) {
+                                await request(`/vault/keys/${k.id}`, token, { method: 'DELETE' });
+                                if (revealed?.id === k.id) setRevealed(null);
+                                await loadVault();
+                              }
+                            }}>Delete</button>
+                          </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-                {revealed && <div className="revealed"><strong>Decrypted Key:</strong> {revealed}</div>}
+
+                <div className="scan-box" style={{ marginTop: '24px' }}>
+                  <h2>Project Secret Leak Scanner</h2>
+                  <p className="lead" style={{ marginBottom: '12px' }}>Scan a workspace directory for hardcoded API keys or tokens before committing.</p>
+                  <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                    <input style={{ flex: 1, minWidth: '240px', marginTop: 0 }} value={scanDir} onChange={e => setScanDir(e.target.value)} placeholder="demo-project" />
+                    <button type="button" className="primary" onClick={scanSecrets}>Scan Directory</button>
+                  </div>
+                  {secretFindings.length > 0 && (
+                    <table>
+                      <thead><tr><th>Severity</th><th>Type</th><th>File &amp; Line</th><th>Masked Value</th></tr></thead>
+                      <tbody>
+                        {secretFindings.map((sf, idx) => (
+                          <tr key={idx}>
+                            <td><span className={`badge ${sf.severity}`}>{sf.severity}</span></td>
+                            <td>{sf.kind}</td>
+                            <td><code>{sf.file}:{sf.line}</code></td>
+                            <td><code>{sf.value}</code></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
               </div>
             )}
           </div>
